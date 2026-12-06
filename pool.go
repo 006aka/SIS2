@@ -1,19 +1,22 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 )
 
 const (
-	WorkerCount = 2
-	QueueSize   = 4
+	WorkerCount       = 2
+	QueueSize         = 4
+	ProcessingTimeout = 5 * time.Second
 )
 
 type queuedTask struct{ id uint64 }
 
-// Pool owns the task map, bounded queue, and worker lifecycle. mu protects all
-// task data and the stopped flag; queue is closed only while holding mu.
+// mu protects tasks, stopped, and sending/closing the bounded queue.
 type Pool struct {
 	mu        sync.RWMutex
 	tasks     map[uint64]Task
@@ -23,9 +26,16 @@ type Pool struct {
 	stopped   bool
 	workers   sync.WaitGroup
 	stopOnce  sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	timeout   time.Duration
 }
 
 func NewPool(workerCount, queueSize int, processor Processor) (*Pool, error) {
+	return NewPoolWithTimeout(workerCount, queueSize, processor, ProcessingTimeout)
+}
+func NewPoolWithTimeout(workerCount, queueSize int, processor Processor, timeout time.Duration) (*Pool, error) {
 	if workerCount < 2 {
 		return nil, fmt.Errorf("worker count must be at least 2")
 	}
@@ -35,22 +45,23 @@ func NewPool(workerCount, queueSize int, processor Processor) (*Pool, error) {
 	if processor == nil {
 		return nil, fmt.Errorf("processor must not be nil")
 	}
-	p := &Pool{tasks: make(map[uint64]Task), queue: make(chan queuedTask, queueSize), processor: processor}
+	if timeout <= 0 {
+		return nil, fmt.Errorf("timeout must be positive")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &Pool{tasks: make(map[uint64]Task), queue: make(chan queuedTask, queueSize), processor: processor, ctx: ctx, cancel: cancel, done: make(chan struct{}), timeout: timeout}
 	p.workers.Add(workerCount)
 	for range workerCount {
 		go p.worker()
 	}
+	go func() { p.workers.Wait(); p.cancel(); close(p.done) }()
 	return p, nil
 }
-
-func NewTextPool() *Pool {
-	p, _ := NewPool(WorkerCount, QueueSize, TextAnalyzer{})
-	return p
-}
-
+func NewTextPool() *Pool { p, _ := NewPool(WorkerCount, QueueSize, TextAnalyzer{}); return p }
 func (p *Pool) Create(input string) (Task, error) {
-	if _, err := (TextAnalyzer{}).Process(input); err != nil {
-		return Task{}, err
+	// Validate only; analysis must be done by the workers, not by HTTP handlers.
+	if strings.TrimSpace(input) == "" {
+		return Task{}, ErrInvalidInput
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -62,8 +73,6 @@ func (p *Pool) Create(input string) (Task, error) {
 	p.tasks[t.ID] = t
 	return t, nil
 }
-
-// Submit rejects immediately when the bounded queue has no free slot.
 func (p *Pool) Submit(id uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -87,6 +96,32 @@ func (p *Pool) Submit(id uint64) error {
 	}
 }
 
+// CreateAndSubmit atomically accepts an HTTP task or rejects it without storing it.
+func (p *Pool) CreateAndSubmit(ctx context.Context, input string) (Task, error) {
+	if err := ctx.Err(); err != nil {
+		return Task{}, err
+	}
+	if strings.TrimSpace(input) == "" {
+		return Task{}, ErrInvalidInput
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return Task{}, ErrStopped
+	}
+	if err := ctx.Err(); err != nil {
+		return Task{}, err
+	}
+	t := Task{ID: p.nextID + 1, Input: input, State: StateQueued}
+	select {
+	case p.queue <- queuedTask{id: t.ID}:
+		p.nextID++
+		p.tasks[t.ID] = t
+		return t, nil
+	default:
+		return Task{}, ErrQueueFull
+	}
+}
 func (p *Pool) Get(id uint64) (Task, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -100,7 +135,6 @@ func (p *Pool) Get(id uint64) (Task, error) {
 	}
 	return t, nil
 }
-
 func (p *Pool) worker() {
 	defer p.workers.Done()
 	for item := range p.queue {
@@ -108,12 +142,23 @@ func (p *Pool) worker() {
 		t := p.tasks[item.id]
 		t.State = StateProcessing
 		p.tasks[item.id] = t
-		input := t.Input
 		p.mu.Unlock()
-
-		result, err := p.processor.Process(input)
+		// The parent is the application context, NOT the HTTP request context.
+		ctx, cancel := context.WithTimeout(p.ctx, p.timeout)
+		var result AnalysisResult
+		err := ctx.Err()
+		if err == nil {
+			if processor, ok := p.processor.(ContextProcessor); ok {
+				result, err = processor.ProcessContext(ctx, t.Input)
+			} else {
+				result, err = p.processor.Process(t.Input)
+			}
+		}
+		if contextErr := ctx.Err(); contextErr != nil {
+			err = contextErr
+		}
+		cancel()
 		p.mu.Lock()
-		t = p.tasks[item.id]
 		if err != nil {
 			t.State = StateFailed
 			t.Error = err.Error()
@@ -126,14 +171,27 @@ func (p *Pool) worker() {
 	}
 }
 
-// Shutdown stops acceptance, drains accepted work, and waits for all workers.
-// It is safe to call more than once and concurrently with Submit.
-func (p *Pool) Shutdown() {
-	p.stopOnce.Do(func() {
-		p.mu.Lock()
-		p.stopped = true
-		close(p.queue)
-		p.mu.Unlock()
-	})
-	p.workers.Wait()
+// StopAccepting is nonblocking and safe to call concurrently.
+func (p *Pool) StopAccepting() {
+	p.stopOnce.Do(func() { p.mu.Lock(); p.stopped = true; close(p.queue); p.mu.Unlock() })
+}
+
+// Shutdown preserves the original blocking Checkpoint 2 method.
+func (p *Pool) Shutdown() { _ = p.ShutdownContext(context.Background()) }
+
+// ShutdownContext drains accepted tasks, or cancels processing on deadline.
+func (p *Pool) ShutdownContext(ctx context.Context) error {
+	p.StopAccepting()
+	select {
+	case <-p.done:
+		return nil
+	default:
+	}
+	select {
+	case <-p.done:
+		return nil
+	case <-ctx.Done():
+		p.cancel()
+		return ctx.Err()
+	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,38 +27,53 @@ var (
 )
 
 type AnalysisResult struct {
-	Words       int
-	Characters  int
-	UniqueWords int
+	Words       int `json:"words"`
+	Characters  int `json:"characters"`
+	UniqueWords int `json:"unique_words"`
 }
-
 type Task struct {
-	ID     uint64
-	Input  string
-	State  TaskState
-	Result *AnalysisResult
-	Error  string
+	ID     uint64          `json:"id"`
+	Input  string          `json:"input"`
+	State  TaskState       `json:"status"`
+	Result *AnalysisResult `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
 }
 
-// Processor is the domain boundary used by workers to analyze task input.
+// Processor keeps the Checkpoint 2 interface compatible.
 type Processor interface {
 	Process(text string) (AnalysisResult, error)
 }
 
+// ContextProcessor is supported by processors that can stop cooperatively.
+type ContextProcessor interface {
+	ProcessContext(ctx context.Context, text string) (AnalysisResult, error)
+}
 type TextAnalyzer struct{}
 
-func (TextAnalyzer) Process(text string) (AnalysisResult, error) {
+func (a TextAnalyzer) Process(text string) (AnalysisResult, error) {
+	return a.ProcessContext(context.Background(), text)
+}
+func (TextAnalyzer) ProcessContext(ctx context.Context, text string) (AnalysisResult, error) {
+	if err := ctx.Err(); err != nil {
+		return AnalysisResult{}, err
+	}
 	if strings.TrimSpace(text) == "" {
 		return AnalysisResult{}, ErrInvalidInput
 	}
 	words := strings.Fields(text)
 	unique := make(map[string]struct{}, len(words))
 	for _, word := range words {
+		if err := ctx.Err(); err != nil {
+			return AnalysisResult{}, err
+		}
 		unique[strings.ToLower(word)] = struct{}{}
 	}
-	return AnalysisResult{Words: len(words), Characters: utf8.RuneCountInString(text), UniqueWords: len(unique)}, nil
+	result := AnalysisResult{Words: len(words), Characters: utf8.RuneCountInString(text), UniqueWords: len(unique)}
+	if err := ctx.Err(); err != nil {
+		return AnalysisResult{}, err
+	}
+	return result, nil
 }
-
 func (r AnalysisResult) String() string {
 	return fmt.Sprintf("words=%d characters=%d unique_words=%d", r.Words, r.Characters, r.UniqueWords)
 }

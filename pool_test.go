@@ -23,7 +23,6 @@ type failingProcessor struct{}
 func (failingProcessor) Process(string) (AnalysisResult, error) {
 	return AnalysisResult{}, errors.New("analysis failed")
 }
-
 func newTestPool(t *testing.T, workers, capacity int, processor Processor) *Pool {
 	t.Helper()
 	p, err := NewPool(workers, capacity, processor)
@@ -33,7 +32,6 @@ func newTestPool(t *testing.T, workers, capacity int, processor Processor) *Pool
 	t.Cleanup(p.Shutdown)
 	return p
 }
-
 func TestCreateValidationAndGet(t *testing.T) {
 	p := NewTextPool()
 	defer p.Shutdown()
@@ -52,10 +50,11 @@ func TestCreateValidationAndGet(t *testing.T) {
 		t.Fatalf("missing task error = %v", err)
 	}
 }
-
 func TestConcurrentProcessingAndResults(t *testing.T) {
 	proc := gatedProcessor{started: make(chan struct{}, 2), release: make(chan struct{})}
 	p := newTestPool(t, 2, 2, proc)
+	var once sync.Once
+	defer once.Do(func() { close(proc.release) })
 	inputs := []string{"one two", "hello Go hello"}
 	var ids []uint64
 	for _, input := range inputs {
@@ -68,11 +67,10 @@ func TestConcurrentProcessingAndResults(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Both processors must have entered before either is released. This proves overlap.
 	for range 2 {
 		<-proc.started
 	}
-	close(proc.release)
+	once.Do(func() { close(proc.release) })
 	p.Shutdown()
 	want := []AnalysisResult{{Words: 2, Characters: 7, UniqueWords: 2}, {Words: 3, Characters: 14, UniqueWords: 2}}
 	for i, id := range ids {
@@ -85,7 +83,6 @@ func TestConcurrentProcessingAndResults(t *testing.T) {
 		}
 	}
 }
-
 func TestDuplicateAndInvalidSubmission(t *testing.T) {
 	p := NewTextPool()
 	defer p.Shutdown()
@@ -100,10 +97,10 @@ func TestDuplicateAndInvalidSubmission(t *testing.T) {
 		t.Fatalf("duplicate Submit = %v", err)
 	}
 }
-
 func TestFullQueueRejectsWithoutChangingTaskState(t *testing.T) {
-	proc := gatedProcessor{started: make(chan struct{}, 2), release: make(chan struct{})}
+	proc := gatedProcessor{started: make(chan struct{}, 3), release: make(chan struct{})}
 	p := newTestPool(t, 2, 1, proc)
+	defer close(proc.release)
 	ids := make([]uint64, 4)
 	for i := range ids {
 		task, err := p.Create(fmt.Sprintf("task %d", i))
@@ -112,13 +109,11 @@ func TestFullQueueRejectsWithoutChangingTaskState(t *testing.T) {
 		}
 		ids[i] = task.ID
 	}
-	if err := p.Submit(ids[0]); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Submit(ids[1]); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
+	// Wait for each worker to start before submitting the next task to a size-1 queue.
+	for i := 0; i < 2; i++ {
+		if err := p.Submit(ids[i]); err != nil {
+			t.Fatal(err)
+		}
 		<-proc.started
 	}
 	if err := p.Submit(ids[2]); err != nil {
@@ -131,9 +126,7 @@ func TestFullQueueRejectsWithoutChangingTaskState(t *testing.T) {
 	if got.State != StatePending {
 		t.Fatalf("rejected task state = %s", got.State)
 	}
-	close(proc.release)
 }
-
 func TestConcurrentRetrievalAndShutdown(t *testing.T) {
 	p := newTestPool(t, WorkerCount, 40, TextAnalyzer{})
 	var ids []uint64
@@ -173,7 +166,6 @@ func TestConcurrentRetrievalAndShutdown(t *testing.T) {
 		t.Fatalf("submit after shutdown = %v", err)
 	}
 }
-
 func TestProcessingFailureAndIndependentTasks(t *testing.T) {
 	p := newTestPool(t, 2, 3, failingProcessor{})
 	first, _ := p.Create("first text")
